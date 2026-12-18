@@ -1,24 +1,24 @@
-name: Recover The Witness Remains public website
+name: Preserve current live Grok website
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - ".github/workflows/recover-grok-site.yml"
-  workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: witness-remains-site-recovery
+  group: live-grok-site-preservation
   cancel-in-progress: false
 
 jobs:
-  capture:
+  preserve-live-site:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
-      - name: Check out archive
+      - name: Check out destination repository
         uses: actions/checkout@v4
 
       - name: Set up Python
@@ -26,156 +26,174 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install browser capture tools
+      - name: Install capture dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install playwright beautifulsoup4
+          python -m pip install playwright beautifulsoup4 requests
           python -m playwright install --with-deps chromium
 
-      - name: Crawl public pages and render PDFs
-        id: capture
+      - name: Crawl and preserve the CURRENT live Grok website
         run: |
-          cat > /tmp/capture_site.py <<'PY'
-          import asyncio, hashlib, json, os, re, zipfile
+          cat > /tmp/preserve_live.py <<'PY'
+          import asyncio, hashlib, json, mimetypes, os, re, time
           from collections import deque
           from datetime import datetime, timezone
           from pathlib import Path
-          from urllib.parse import urljoin, urlparse, urldefrag
-          from xml.etree import ElementTree
+          from urllib.parse import urljoin, urlparse, urldefrag, unquote
           from bs4 import BeautifulSoup
           from playwright.async_api import async_playwright
 
-          BASE = "https://gods-witness-remains.grok.me/"
-          HOST = urlparse(BASE).netloc
-          ROOT = Path("18_GROK_WEBSITE_RECOVERY/output")
-          PAGES = ROOT / "pages"
-          PAGES.mkdir(parents=True, exist_ok=True)
-          MAX_PAGES = 650
-          queue = deque([BASE])
-          seen = set()
-          records = []
-          failures = []
+          SOURCE = "https://gods-witness-remains.grok.me/"
+          ROOT = Path("LIVE_GROK_SITE_CAPTURE_2026-12-19")
+          HTML = ROOT / "html"
+          PDF = ROOT / "rendered-pdf"
+          FILES = ROOT / "downloaded-assets"
+          for d in (HTML, PDF, FILES): d.mkdir(parents=True, exist_ok=True)
+          started = datetime.now(timezone.utc).isoformat()
+          home_host = urlparse(SOURCE).netloc
+          queue = deque([SOURCE])
+          visited, saved, errors, external_assets = set(), [], [], set()
+          max_pages = 2000
+          max_assets = 10000
 
-          def safe_name(url, index):
-              path = urlparse(url).path.strip("/")
-              slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", path).strip("-") or "home"
-              return f"{index:04d}-{slug[:100]}.pdf"
+          def clean_name(value):
+              value = unquote(value).split("?")[0].split("#")[0]
+              name = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip("/"))[-150:]
+              return name or "index"
+
+          def target_path(url, folder):
+              p = urlparse(url)
+              rel = clean_name(p.path)
+              if not Path(rel).suffix: rel += ".html"
+              digest = hashlib.sha256(url.encode()).hexdigest()[:12]
+              return folder / (digest + "_" + rel)
+
+          def record(url, path, kind, status=None):
+              data = path.read_bytes()
+              saved.append({"url":url,"file":str(path.relative_to(ROOT)),"kind":kind,
+                "http_status":status,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()})
 
           async def main():
-              async with async_playwright() as p:
-                  browser = await p.chromium.launch()
-                  context = await browser.new_context(viewport={"width": 1440, "height": 1000}, accept_downloads=False)
-                  page = await context.new_page()
-                  # Seed the queue from sitemap locations where the site exposes one.
-                  for sitemap in (urljoin(BASE, "sitemap.xml"), urljoin(BASE, "sitemap_index.xml")):
-                      try:
-                          response = await page.request.get(sitemap, timeout=15000)
-                          if response.ok:
-                              xml = await response.text()
-                              root = ElementTree.fromstring(xml)
-                              for node in root.iter():
-                                  if node.tag.lower().endswith("loc") and node.text:
-                                      candidate = urldefrag(node.text.strip())[0]
-                                      if urlparse(candidate).netloc == HOST:
-                                          queue.append(candidate)
-                      except Exception:
-                          pass
+            async with async_playwright() as p:
+              browser = await p.chromium.launch()
+              context = await browser.new_context(viewport={"width":1440,"height":1100},
+                accept_downloads=True, ignore_https_errors=True)
+              page = await context.new_page()
+              async def download_asset(url, source_page):
+                if url in external_assets or len(external_assets) >= max_assets: return
+                external_assets.add(url)
+                try:
+                  response = await context.request.get(url, timeout=60000)
+                  if not response.ok:
+                    errors.append({"url":url,"status":response.status,"stage":"asset download"}); return
+                  body = await response.body()
+                  if not body: return
+                  ctype = response.headers.get("content-type","").split(";")[0].strip()
+                  ext = Path(urlparse(url).path).suffix
+                  if not ext:
+                    ext = mimetypes.guess_extension(ctype) or ".bin"
+                  dest = target_path(url, FILES)
+                  dest = dest.with_suffix(ext)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(body)
+                  record(url,dest,"asset:"+ctype,response.status)
+                except Exception as e:
+                  errors.append({"url":url,"stage":"asset download","error":str(e)[:350]})
 
-                  while queue and len(seen) < MAX_PAGES:
-                      url = urldefrag(queue.popleft())[0]
-                      if url in seen:
-                          continue
-                      parsed = urlparse(url)
-                      if parsed.scheme not in ("http", "https") or parsed.netloc != HOST:
-                          continue
-                      if re.search(r"\.(pdf|png|jpe?g|gif|zip|mp4|mp3|svg|css|js)(?:$|\?)", parsed.path, re.I):
-                          continue
-                      seen.add(url)
-                      status = None
-                      title = ""
-                      try:
-                          response = await page.goto(url, wait_until="networkidle", timeout=45000)
-                          if response:
-                              status = response.status
-                          if status and status >= 400:
-                              failures.append({"url": url, "status": status, "error": "HTTP response"})
-                              continue
-                          await page.wait_for_timeout(900)
-                          title = await page.title()
-                          html = await page.content()
-                          soup = BeautifulSoup(html, "html.parser")
-                          for a in soup.find_all("a", href=True):
-                              target = urldefrag(urljoin(url, a["href"]))[0]
-                              tp = urlparse(target)
-                              if tp.netloc == HOST and tp.scheme in ("http", "https") and target not in seen:
-                                  queue.append(target)
-                          filename = safe_name(url, len(records) + 1)
-                          path = PAGES / filename
-                          await page.pdf(path=str(path), format="A4", print_background=True, prefer_css_page_size=True)
-                          digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                          records.append({
-                              "url": url, "title": title, "filename": f"pages/{filename}",
-                              "bytes": path.stat().st_size, "sha256": digest,
-                              "http_status": status, "captured_at_utc": datetime.now(timezone.utc).isoformat()
-                          })
-                          print(f"CAPTURED {len(records)} {url}")
-                      except Exception as exc:
-                          failures.append({"url": url, "status": status, "error": str(exc)[:500]})
-                          print(f"FAILED {url}: {exc}")
-                  await browser.close()
+              while queue and len(visited) < max_pages:
+                url = urldefrag(queue.popleft())[0]
+                if url in visited: continue
+                parsed = urlparse(url)
+                if parsed.scheme not in ("http","https") or parsed.netloc != home_host: continue
+                if parsed.path.lower().endswith((".pdf",".png",".jpg",".jpeg",".gif",".webp",".svg",".zip",".mp4",".mp3",".woff",".woff2",".ttf")):
+                  await download_asset(url, None); continue
+                visited.add(url)
+                try:
+                  response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                  if response and response.status >= 400:
+                    errors.append({"url":url,"status":response.status,"stage":"page"}); continue
+                  try: await page.wait_for_load_state("networkidle", timeout=12000)
+                  except Exception: pass
+                  await page.wait_for_timeout(1200)
+                  # Scroll through the document to trigger lazy-loaded images and sections.
+                  await page.evaluate("""async () => { for (let y=0; y<document.body.scrollHeight; y+=800) { window.scrollTo(0,y); await new Promise(r=>setTimeout(r,120)); } window.scrollTo(0,0); }""")
+                  await page.wait_for_timeout(500)
+                  html = await page.content()
+                  soup = BeautifulSoup(html,"html.parser")
+                  html_path = target_path(url,HTML)
+                  html_path.write_text(html,encoding="utf-8")
+                  record(url,html_path,"rendered-html",response.status if response else None)
+                  pdf_path = target_path(url,PDF).with_suffix(".pdf")
+                  await page.pdf(path=str(pdf_path),format="A4",print_background=True,
+                    prefer_css_page_size=True,display_header_footer=True,
+                    header_template="<span></span>",
+                    footer_template="<div style='font-size:8px;width:100%;text-align:center'><span class='pageNumber'></span> / <span class='totalPages'></span></div>")
+                  record(url,pdf_path,"rendered-page-pdf")
+                  title = await page.title()
+                  print("PAGE",len(visited),response.status if response else "?",title,url)
 
-              manifest = {
-                  "source": BASE,
-                  "capture_started_by": "GitHub Actions browser workflow",
-                  "captured_at_utc": datetime.now(timezone.utc).isoformat(),
-                  "pages_attempted": len(seen),
-                  "pages_captured": len(records),
-                  "failures": failures,
-                  "records": records,
-                  "limitations": "Only publicly reachable same-domain pages discovered from the home page and exposed sitemaps are included. This does not recover private or unpublished Grok data."
-              }
-              (ROOT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-              (ROOT / "HASHES.sha256").write_text("".join(f"{r['sha256']}  {r['filename']}\n" for r in records), encoding="utf-8")
-              stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-              archive = ROOT / f"gods-witness-remains-capture-{stamp}.zip"
-              with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-                  z.write(ROOT / "manifest.json", "manifest.json")
-                  z.write(ROOT / "HASHES.sha256", "HASHES.sha256")
-                  for r in records:
-                      z.write(ROOT / r["filename"], r["filename"])
-              print(f"RESULT captured={len(records)} attempted={len(seen)} failures={len(failures)} zip={archive} bytes={archive.stat().st_size}")
-              if not records:
-                  raise SystemExit("No pages were captured. The source site may be unavailable or blocking the runner.")
+                  # Capture hyperlinks, images, media, scripts, stylesheets, icons and srcsets.
+                  for tag in soup.find_all(True):
+                    for attr in ("href","src","poster","data-src","data-original"):
+                      raw = tag.get(attr)
+                      if not raw or raw.startswith(("data:","javascript:","mailto:","tel:")): continue
+                      absolute = urldefrag(urljoin(url,raw))[0]
+                      if tag.name in ("a","area") and attr=="href":
+                        ap=urlparse(absolute)
+                        if ap.scheme in ("http","https"):
+                          if ap.netloc==home_host: queue.append(absolute)
+                          elif re.search(r"\.(pdf|epub|docx?|xlsx?|pptx?|zip|png|jpe?g|gif|webp|svg|mp4|mp3)(?:$|\?)",ap.path,re.I):
+                            await download_asset(absolute,url)
+                      elif tag.name in ("img","source","video","audio","script","link","iframe","embed","object"):
+                        await download_asset(absolute,url)
+                    srcset=tag.get("srcset")
+                    if srcset:
+                      for item in srcset.split(","):
+                        raw=item.strip().split(" ")[0]
+                        if raw: await download_asset(urljoin(url,raw),url)
+                  # CSS url(...) resources, including background images and fonts.
+                  for css in soup.find_all("style"):
+                    for raw in re.findall(r"url\(['""]?([^'"")]+)",css.get_text()):
+                      if not raw.startswith("data:"): await download_asset(urljoin(url,raw),url)
+                except Exception as e:
+                  errors.append({"url":url,"stage":"page capture","error":str(e)[:500]})
+                  print("ERROR",url,str(e)[:250])
+              await browser.close()
+
           asyncio.run(main())
+          finished = datetime.now(timezone.utc).isoformat()
+          manifest={"source_of_truth":SOURCE,"capture_started_utc":started,"capture_finished_utc":finished,
+            "method":"Fresh Playwright Chromium crawl of the live public Grok domain; rendered HTML, page PDFs, linked downloadable assets, images, media, styles and scripts.",
+            "pages_discovered":len(visited),"files_saved":len(saved),
+            "html_pages":sum(x["kind"]=="rendered-html" for x in saved),
+            "rendered_page_pdfs":sum(x["kind"]=="rendered-page-pdf" for x in saved),
+            "downloaded_assets":sum(x["kind"].startswith("asset:") for x in saved),
+            "errors":errors,"files":saved,
+            "scope_note":"This captures publicly reachable pages and resources discovered by crawling the live domain. Login-only, unpublished, blocked, dynamically hidden, or unlinked private Grok data cannot be retrieved by a public crawler."}
+          (ROOT/"MANIFEST.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
+          with (ROOT/"SHA256SUMS.txt").open("w",encoding="utf-8") as f:
+            for x in saved: f.write(x["sha256"]+"  "+x["file"]+"\n")
+          print("CAPTURE_TOTALS",json.dumps({k:manifest[k] for k in ("pages_discovered","files_saved","html_pages","rendered_page_pdfs","downloaded_assets")}))
+          if not saved: raise SystemExit("No live-site content was saved; refusing to report a successful preservation.")
           PY
-          python /tmp/capture_site.py
+          python /tmp/preserve_live.py
 
-      - name: Upload recovery archive as a downloadable artifact
+      - name: Upload complete live-site copy as downloadable ZIP artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: witness-remains-website-recovery
-          path: 18_GROK_WEBSITE_RECOVERY/output/
+          name: LIVE-GROK-WEBSITE-CAPTURE-2026-12-19
+          path: LIVE_GROK_SITE_CAPTURE_2026-12-19/
           if-no-files-found: warn
           retention-days: 90
-          compression-level: 0
+          compression-level: 6
 
-      - name: Commit the new preservation copy when it fits GitHub file limits
+      - name: Commit the dated live-site snapshot without replacing older material
         if: success()
         run: |
           set -e
-          ZIP_FILE=$(find 18_GROK_WEBSITE_RECOVERY/output -maxdepth 1 -name 'gods-witness-remains-capture-*.zip' -type f | head -n 1)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$ZIP_FILE" ] && [ "$(stat -c%s "$ZIP_FILE")" -lt 90000000 ]; then
-            git add 18_GROK_WEBSITE_RECOVERY/output/manifest.json 18_GROK_WEBSITE_RECOVERY/output/HASHES.sha256 "$ZIP_FILE"
-            git commit -m "Preserve public Witness Remains website capture"
-            git push
-          else
-            git add 18_GROK_WEBSITE_RECOVERY/output/manifest.json 18_GROK_WEBSITE_RECOVERY/output/HASHES.sha256
-            git commit -m "Preserve Witness Remains capture manifest and hashes"
-            git push
-            echo "ZIP exceeds safe GitHub repository file size; use the workflow artifact."
-          fi
-
-# Manual live-source preservation refresh requested 2026-12-19: capture the currently published Grok website, not an earlier archive snapshot.
+          git add LIVE_GROK_SITE_CAPTURE_2026-12-19/
+          git commit -m "Preserve fresh live Grok website snapshot 2026-12-19" || echo "No changes to commit"
+          git push
