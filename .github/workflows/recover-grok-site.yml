@@ -153,7 +153,7 @@ jobs:
                         if raw: await download_asset(urljoin(url,raw),url)
                   # CSS url(...) resources, including background images and fonts.
                   for css in soup.find_all("style"):
-                    for raw in re.findall(r"url\(['""]?([^'"")]+)",css.get_text()):
+                    for raw in re.findall(r"""url\([\'"]?([^\'")]+)""",css.get_text()):
                       if not raw.startswith("data:"): await download_asset(urljoin(url,raw),url)
                 except Exception as e:
                   errors.append({"url":url,"stage":"page capture","error":str(e)[:500]})
