@@ -177,3 +177,5 @@ jobs:
             git push
             echo "ZIP exceeds safe GitHub repository file size; use the workflow artifact."
           fi
+
+# Manual live-source preservation refresh requested 2026-12-19: capture the currently published Grok website, not an earlier archive snapshot.
