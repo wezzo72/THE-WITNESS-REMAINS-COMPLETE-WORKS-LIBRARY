@@ -1,0 +1,179 @@
+name: Recover The Witness Remains public website
+
+on:
+  push:
+    paths:
+      - ".github/workflows/recover-grok-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: witness-remains-site-recovery
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out archive
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install browser capture tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install playwright beautifulsoup4
+          python -m playwright install --with-deps chromium
+
+      - name: Crawl public pages and render PDFs
+        id: capture
+        run: |
+          cat > /tmp/capture_site.py <<'PY'
+          import asyncio, hashlib, json, os, re, zipfile
+          from collections import deque
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse, urldefrag
+          from xml.etree import ElementTree
+          from bs4 import BeautifulSoup
+          from playwright.async_api import async_playwright
+
+          BASE = "https://gods-witness-remains.grok.me/"
+          HOST = urlparse(BASE).netloc
+          ROOT = Path("18_GROK_WEBSITE_RECOVERY/output")
+          PAGES = ROOT / "pages"
+          PAGES.mkdir(parents=True, exist_ok=True)
+          MAX_PAGES = 650
+          queue = deque([BASE])
+          seen = set()
+          records = []
+          failures = []
+
+          def safe_name(url, index):
+              path = urlparse(url).path.strip("/")
+              slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", path).strip("-") or "home"
+              return f"{index:04d}-{slug[:100]}.pdf"
+
+          async def main():
+              async with async_playwright() as p:
+                  browser = await p.chromium.launch()
+                  context = await browser.new_context(viewport={"width": 1440, "height": 1000}, accept_downloads=False)
+                  page = await context.new_page()
+                  # Seed the queue from sitemap locations where the site exposes one.
+                  for sitemap in (urljoin(BASE, "sitemap.xml"), urljoin(BASE, "sitemap_index.xml")):
+                      try:
+                          response = await page.request.get(sitemap, timeout=15000)
+                          if response.ok:
+                              xml = await response.text()
+                              root = ElementTree.fromstring(xml)
+                              for node in root.iter():
+                                  if node.tag.lower().endswith("loc") and node.text:
+                                      candidate = urldefrag(node.text.strip())[0]
+                                      if urlparse(candidate).netloc == HOST:
+                                          queue.append(candidate)
+                      except Exception:
+                          pass
+
+                  while queue and len(seen) < MAX_PAGES:
+                      url = urldefrag(queue.popleft())[0]
+                      if url in seen:
+                          continue
+                      parsed = urlparse(url)
+                      if parsed.scheme not in ("http", "https") or parsed.netloc != HOST:
+                          continue
+                      if re.search(r"\.(pdf|png|jpe?g|gif|zip|mp4|mp3|svg|css|js)(?:$|\?)", parsed.path, re.I):
+                          continue
+                      seen.add(url)
+                      status = None
+                      title = ""
+                      try:
+                          response = await page.goto(url, wait_until="networkidle", timeout=45000)
+                          if response:
+                              status = response.status
+                          if status and status >= 400:
+                              failures.append({"url": url, "status": status, "error": "HTTP response"})
+                              continue
+                          await page.wait_for_timeout(900)
+                          title = await page.title()
+                          html = await page.content()
+                          soup = BeautifulSoup(html, "html.parser")
+                          for a in soup.find_all("a", href=True):
+                              target = urldefrag(urljoin(url, a["href"]))[0]
+                              tp = urlparse(target)
+                              if tp.netloc == HOST and tp.scheme in ("http", "https") and target not in seen:
+                                  queue.append(target)
+                          filename = safe_name(url, len(records) + 1)
+                          path = PAGES / filename
+                          await page.pdf(path=str(path), format="A4", print_background=True, prefer_css_page_size=True)
+                          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                          records.append({
+                              "url": url, "title": title, "filename": f"pages/{filename}",
+                              "bytes": path.stat().st_size, "sha256": digest,
+                              "http_status": status, "captured_at_utc": datetime.now(timezone.utc).isoformat()
+                          })
+                          print(f"CAPTURED {len(records)} {url}")
+                      except Exception as exc:
+                          failures.append({"url": url, "status": status, "error": str(exc)[:500]})
+                          print(f"FAILED {url}: {exc}")
+                  await browser.close()
+
+              manifest = {
+                  "source": BASE,
+                  "capture_started_by": "GitHub Actions browser workflow",
+                  "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+                  "pages_attempted": len(seen),
+                  "pages_captured": len(records),
+                  "failures": failures,
+                  "records": records,
+                  "limitations": "Only publicly reachable same-domain pages discovered from the home page and exposed sitemaps are included. This does not recover private or unpublished Grok data."
+              }
+              (ROOT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+              (ROOT / "HASHES.sha256").write_text("".join(f"{r['sha256']}  {r['filename']}\n" for r in records), encoding="utf-8")
+              stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+              archive = ROOT / f"gods-witness-remains-capture-{stamp}.zip"
+              with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+                  z.write(ROOT / "manifest.json", "manifest.json")
+                  z.write(ROOT / "HASHES.sha256", "HASHES.sha256")
+                  for r in records:
+                      z.write(ROOT / r["filename"], r["filename"])
+              print(f"RESULT captured={len(records)} attempted={len(seen)} failures={len(failures)} zip={archive} bytes={archive.stat().st_size}")
+              if not records:
+                  raise SystemExit("No pages were captured. The source site may be unavailable or blocking the runner.")
+          asyncio.run(main())
+          PY
+          python /tmp/capture_site.py
+
+      - name: Upload recovery archive as a downloadable artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: witness-remains-website-recovery
+          path: 18_GROK_WEBSITE_RECOVERY/output/
+          if-no-files-found: warn
+          retention-days: 90
+          compression-level: 0
+
+      - name: Commit the new preservation copy when it fits GitHub file limits
+        if: success()
+        run: |
+          set -e
+          ZIP_FILE=$(find 18_GROK_WEBSITE_RECOVERY/output -maxdepth 1 -name 'gods-witness-remains-capture-*.zip' -type f | head -n 1)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$ZIP_FILE" ] && [ "$(stat -c%s "$ZIP_FILE")" -lt 90000000 ]; then
+            git add 18_GROK_WEBSITE_RECOVERY/output/manifest.json 18_GROK_WEBSITE_RECOVERY/output/HASHES.sha256 "$ZIP_FILE"
+            git commit -m "Preserve public Witness Remains website capture"
+            git push
+          else
+            git add 18_GROK_WEBSITE_RECOVERY/output/manifest.json 18_GROK_WEBSITE_RECOVERY/output/HASHES.sha256
+            git commit -m "Preserve Witness Remains capture manifest and hashes"
+            git push
+            echo "ZIP exceeds safe GitHub repository file size; use the workflow artifact."
+          fi
